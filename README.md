@@ -64,13 +64,13 @@ Example Qwen3 configuration with approximate weight sizes:
 |----------------|--------------------------------------|-----------|--------|
 | Draft model    | Qwen3-4B-Instruct-2507 + LoRA        | bf16      | ~10 GB |
 | Target model   | Qwen3-30B-A3B-Instruct-2507          | bf16      | ~60 GB |
-| MLP router     | 2048 → 128 → 1, excluding projection | fp32      | ~1 MB  |
+| MLP router     | 2048 → 128 → 1, excluding projection | —         | —      |
 
 Allow additional memory for the draft copy, frozen projection, activations and KV caches.
 
 ## Data
 
-PSD uses the LaMP user splits processed by OPPU (EMNLP 2024).
+Use the official LaMP user-based split, with disjoint sets of training, validation and test users.
 See [docs/DATA.md](docs/DATA.md) for the download link and directory layout.
 Prompt templates are included under `./prompt`.
 
@@ -271,7 +271,7 @@ MLP-router training defaults (`scripts/train_mlp_classifier.py`):
 | Optimiser        | AdamW, lr 1e-3, weight decay 0 |
 | Epochs           | 5 |
 | Batch size       | 256 tokens |
-| Train / val split | 90 / 10 by response, seed=0 |
+| Train / val split | 90% / 10% |
 | Loss             | Binary cross-entropy with soft labels |
 
 ## Ablation switches
@@ -293,10 +293,5 @@ MLP-router training defaults (`scripts/train_mlp_classifier.py`):
 * `--measure_latency` -- per-query wall-clock and ms/token.
 * `--estimate_flops` -- coarse FLOPs accounting for PSD vs target-only.
 
-The latency and FLOPs summaries are also embedded in the prediction
-JSON for downstream analysis.
-
-## Backwards compatibility
-
-Legacy aliases such as `--gamma_personal` for `--lambda_max` emit a `DeprecationWarning`; see `psd/cli.py` for the full mapping.
-
+Inference uses Hugging Face Transformers. The prediction JSON includes
+latency and FLOPs summaries when enabled.
