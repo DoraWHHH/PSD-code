@@ -286,9 +286,3 @@ Argument names were refactored to match the paper notation
 (`gamma_personal` -> `lambda_max`, etc.). The old flags still work and
 emit a `DeprecationWarning`; see `psd/cli.py` for the full mapping.
 
-## Citation
-
-If you use this code, please cite both PSD and the underlying OPPU
-paper, whose data splits we reuse:
-
-
