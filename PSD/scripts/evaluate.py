@@ -1,10 +1,6 @@
 """
 Offline evaluator for PSD predictions on the LaMP benchmark.
 
-This is the authoritative scoring script: every metric here matches the
-original ``eval_task_offline.py`` byte-for-byte; only argument parsing,
-docstrings and code organisation have been touched.
-
 Supported task ids
 ------------------
 * ``LaMP_1``   citation                : Accuracy + macro F1 over ``{[1], [2]}``
@@ -304,35 +300,9 @@ def metric_accuracy_macro_f1(preds, labels, all_labels):
 
 
 def metric_mae_rmse(preds, labels):
-    """MAE / RMSE for LaMP_3 with the original fallback semantics.
-
-    When a prediction cannot be parsed as a float, we fall back to the
-    rating end-point (1 or 5) closer to the gold value -- matching the
-    behaviour of the upstream evaluator.
-    """
-    ys: List[float] = []
-    ps: List[float] = []
-    for p, y in zip(preds, labels):
-        p = normalize_text(p)
-        y = normalize_text(y)
-
-        try:
-            pv = float(p)
-        except Exception:
-            try:
-                yv = float(y)
-            except Exception:
-                continue
-            pv = 1.0 if abs(1 - yv) <= abs(5 - yv) else 5.0
-
-        try:
-            yv = float(y)
-        except Exception:
-            continue
-
-        ps.append(pv)
-        ys.append(yv)
-
+    """Compute errors for numeric ratings."""
+    ys = [float(y) for y in labels]
+    ps = [float(p) for p in preds]
     n = len(ys)
     if n == 0:
         return {"MAE": 0.0, "RMSE": 0.0}
@@ -374,6 +344,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--task_name", required=True,
                         help="LaMP task id: LaMP_1 / LaMP_2M / LaMP_2N / "
                              "LaMP_3 / LaMP_4 / LaMP_5 / LaMP_7.")
+    parser.add_argument("--f_references")
+    parser.add_argument("--f_predictions")
     parser.add_argument("--output_file", required=True,
                         help="Where to write the metric JSON.")
     return parser.parse_args()
@@ -399,6 +371,8 @@ def main() -> None:
     gold_dict = {str(x["id"]): normalize_text(x["output"]) for x in golds}
     pred_dict_raw = {str(x["id"]): normalize_text(x["output"]) for x in preds}
 
+    if len(gold_dict) != len(golds) or len(pred_dict_raw) != len(preds):
+        raise ValueError("Duplicate P IDs")
     gold_ids = set(gold_dict.keys())
     pred_ids = set(pred_dict_raw.keys())
     if gold_ids != pred_ids:
@@ -407,7 +381,7 @@ def main() -> None:
         raise ValueError(f"IDs mismatch. missing={len(missing)} extra={len(extra)}")
 
     ordered_ids = sorted(
-        gold_ids, key=lambda z: int(z) if z.isdigit() else z
+        gold_ids, key=str
     )
     y_true = [gold_dict[i] for i in ordered_ids]
 
@@ -422,23 +396,29 @@ def main() -> None:
         result = metric_accuracy_macro_f1(y_pred, y_true, LAMP_2N_LABELS)
     elif args.task_name == "LaMP_3":
         y_pred = [normalize_lamp3(pred_dict_raw[i]) for i in ordered_ids]
-        # Map any INVALID prediction to whichever endpoint (1 or 5) is
-        # closer to the gold rating; this matches the original script.
-        y_pred_num: List[str] = []
-        for p, y in zip(y_pred, y_true):
-            if p != "INVALID":
-                y_pred_num.append(p)
-            else:
-                try:
-                    yv = float(y)
-                    y_pred_num.append("1" if abs(1 - yv) <= abs(5 - yv) else "5")
-                except Exception:
-                    y_pred_num.append("1")
-        result = metric_mae_rmse(y_pred_num, y_true)
+        if "INVALID" in y_pred:
+            raise ValueError("LaMP-3 requires ratings from 1 through 5")
+        result = metric_mae_rmse(y_pred, y_true)
     else:
         # LaMP_4 / LaMP_5 / LaMP_7: free-form text generation.
         y_pred = [pred_dict_raw[i] for i in ordered_ids]
         result = metric_rouge(y_pred, y_true)
+
+    if args.f_predictions and not args.f_references:
+        raise ValueError("Supply target references for the F predictions")
+    if args.f_references:
+        def index(obj):
+            records = obj["golds"]
+            keyed = {str(x["id"]):normalize_text(x["output"]) for x in records}
+            if obj["task"] != args.task_name or len(keyed) != len(records) or not keyed:
+                raise ValueError("Invalid task, empty F split or duplicate ID")
+            return keyed
+        ref = index(load_json(args.f_references))
+        pred = index(load_json(args.f_predictions) if args.f_predictions else pred_obj)
+        if ref.keys() != pred.keys():
+            raise ValueError("F IDs differ")
+        result = {"task":args.task_name, "P":result,
+                  "F":metric_rouge([pred[i] for i in ref], list(ref.values()))}
 
     with open(args.output_file, "w", encoding="utf-8") as f:
         json.dump(result, f, indent=2, ensure_ascii=False)

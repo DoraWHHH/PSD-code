@@ -20,15 +20,15 @@ from peft import LoraConfig, prepare_model_for_kbit_training
 # ----------------------------------------------------------------------
 # Defaults
 # ----------------------------------------------------------------------
-DEFAULT_TARGET_MODULES: List[str] = ["q_proj", "k_proj", "v_proj", "o_proj"]
+DEFAULT_TARGET_MODULES: List[str] = ["q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "gate_proj", "down_proj"]
 
 
 @dataclass
 class DefaultLoraConfig:
     """Hyperparameters of the per-user / per-task LoRA adapter."""
 
-    r: int = 8
-    lora_alpha: int = 8
+    r: int = 16
+    lora_alpha: int = 32
     lora_dropout: float = 0.05
     bias: str = "none"
     task_type: str = "CAUSAL_LM"
@@ -43,19 +43,19 @@ class DefaultTrainingArgs:
     """Hyperparameters of the SFT loop used by both training scripts."""
 
     output_dir: str = "outputs/"
-    per_device_train_batch_size: int = 16
+    per_device_train_batch_size: int = 4
     gradient_accumulation_steps: int = 1
     optim: str = "adamw_torch"
     num_train_epochs: int = 3
-    save_steps: int = int(1e9)        # effectively disable intermediate saves
+    save_strategy: str = "no"
     logging_steps: int = 50
-    learning_rate: float = 1e-4
+    learning_rate: float = 2e-4
     weight_decay: float = 1e-2
     bf16: bool = True
-    max_grad_norm: float = 0.3
+    max_grad_norm: float = 1.0
     warmup_ratio: float = 0.1
     group_by_length: bool = True
-    lr_scheduler_type: str = "linear"
+    lr_scheduler_type: str = "cosine"
     report_to: str = "none"
 
 
@@ -85,11 +85,14 @@ def build_training_arguments(
     """Construct a ``TrainingArguments`` with project-wide defaults.
 
     The most frequently overridden knobs are exposed as keyword
-    arguments; everything else can be patched through ``extra``.
+    arguments; everything else can be specified through ``extra``.
     Gradient-checkpointing kwargs are populated automatically when
     ``num_train_epochs > 0``.
     """
     cfg = asdict(DEFAULT_TRAINING_ARGS)
+    if not torch.cuda.is_available():
+        cfg["use_cpu"] = True
+        cfg["bf16"] = False
     if per_device_train_batch_size is not None:
         cfg["per_device_train_batch_size"] = per_device_train_batch_size
     if num_train_epochs is not None:
@@ -105,14 +108,9 @@ def build_training_arguments(
 
 
 def prepare_base_model_for_training(base_model):
-    """Apply gradient checkpointing and ``prepare_model_for_kbit_training``.
-
-    Both training scripts apply this preamble; pulling it into one place
-    avoids configuration drift.
-    """
     base_model.config.use_cache = False
-    base_model.gradient_checkpointing_enable()
-    base_model = prepare_model_for_kbit_training(base_model)
+    base_model.requires_grad_(False)
+    base_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     return base_model
 
 

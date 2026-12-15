@@ -15,7 +15,8 @@ import torch
 from peft import PeftModel
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from .classifier import MLPClassifier
+from .classifier import MLPClassifier, Router
+from copy import deepcopy
 
 
 def load_tokenizer(model_name: str):
@@ -49,7 +50,7 @@ def load_base_model(model_name: str, device: str, tokenizer):
         model_name,
         device_map=device,
         trust_remote_code=True,
-        torch_dtype=torch.bfloat16,
+        torch_dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32,
     )
     base_model.config.use_cache = True
     base_model.config.pad_token_id = tokenizer.pad_token_id
@@ -58,28 +59,10 @@ def load_base_model(model_name: str, device: str, tokenizer):
 
 
 def merge_task_lora(base_model, task_lora_path: str, verbose: bool = True):
-    """Load a task-level LoRA adapter into ``base_model`` and merge it.
-
-    If the path does not exist or merging fails, the input model is
-    returned unchanged (with a printed warning).
-    """
-    if not os.path.exists(task_lora_path):
-        if verbose:
-            print(f"   [warn] Task LoRA not found at {task_lora_path}")
-        return base_model
-
-    try:
-        model_with_task_lora = PeftModel.from_pretrained(
-            base_model, task_lora_path, is_trainable=False
-        )
-        merged = model_with_task_lora.merge_and_unload()
-        if verbose:
-            print("   [ok]   Task LoRA merged")
-        return merged
-    except Exception as e:
-        if verbose:
-            print(f"   [warn] Failed to merge task LoRA: {e}")
-        return base_model
+    merged = PeftModel.from_pretrained(base_model, task_lora_path, is_trainable=False).merge_and_unload()
+    if "peft_config" in vars(merged):
+        del merged.peft_config
+    return merged
 
 
 def load_target_model(target_model_path: str, tokenizer):
@@ -88,7 +71,7 @@ def load_target_model(target_model_path: str, tokenizer):
         target_model_path,
         device_map="auto",
         trust_remote_code=True,
-        torch_dtype=torch.bfloat16,
+        torch_dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32,
     )
     target_model.config.use_cache = True
     target_model.config.pad_token_id = tokenizer.pad_token_id
@@ -102,29 +85,27 @@ def load_mlp_classifier(
     input_dim: int,
     device: str,
     hidden_dim: int = 128,
-    dtype: torch.dtype = torch.bfloat16,
-) -> MLPClassifier:
-    """Instantiate ``MLPClassifier`` and load weights from disk."""
-    classifier = MLPClassifier(input_dim=input_dim, hidden_dim=hidden_dim)
-    classifier.load_state_dict(torch.load(classifier_path, map_location=device))
-    classifier.to(device)
-    classifier = classifier.to(dtype)
-    classifier.eval()
-    return classifier
+    backbone="qwen3",
+    projection_seed=0,
+):
+    head = MLPClassifier(hidden_dim=hidden_dim)
+    head.load_state_dict(torch.load(classifier_path, map_location="cpu", weights_only=True))
+    return Router(head, input_dim, backbone, projection_seed).to(device).eval()
 
 
 def load_user_lora(base_model, user_lora_path: str):
     """Wrap ``base_model`` with a user-specific LoRA adapter (read-only)."""
     user_model = PeftModel.from_pretrained(
-        base_model, user_lora_path, is_trainable=False
+        deepcopy(base_model), user_lora_path, is_trainable=False
     )
+    user_model = user_model.merge_and_unload()
     user_model.eval()
     return user_model
 
 
 def get_target_model_dims(target_model) -> Tuple[int, int]:
     """Return ``(hidden_size, num_layers)`` of a HuggingFace decoder LM."""
-    hidden_dim = target_model.config.hidden_size
+    hidden_dim = getattr(target_model.config, "text_config", target_model.config).hidden_size
     if hasattr(target_model.model, "layers"):
         num_layers = len(target_model.model.layers)
     else:

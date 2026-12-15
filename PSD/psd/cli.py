@@ -1,28 +1,4 @@
-"""
-Command-line interface for the PSD inference script.
-
-The argument parser is factored out so that downstream code (tests,
-notebooks, alternative entry points) can build an ``argparse.Namespace``
-programmatically without copy-pasting.
-
-Naming reference (matches the paper after the refactor)
--------------------------------------------------------
-``lambda``                 = relaxation coefficient (paper Eq. 5-6)
-    ``lambda_max``         = personalised end of the range (default 10.0)
-    ``lambda_min``         = factual end of the range     (default  2.0)
-    ``static_lambda``      = use a single value for every position
-
-``gamma``                  = entropy-gate sensitivity (paper Eq. 9)
-    ``entropy_gate_gamma`` = threshold multiplier (default 2.0)
-    ``entropy_gate_beta``  = EMA decay (default 0.9)
-    ``entropy_gate_warmup``= tokens skipped before the gate activates
-
-Old CLI flags (``--gamma_personal`` / ``--gamma_factual`` /
-``--static_gamma`` / ``--gamma`` / ``--save_gamma_log``) are still
-accepted as deprecated aliases and emit a ``DeprecationWarning`` at
-runtime; remove them once your launch scripts have been updated.
-"""
-
+"""Inference options for PSD and baselines."""
 from __future__ import annotations
 
 import argparse
@@ -55,14 +31,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="Number of BM25-retrieved history items to prepend.")
     parser.add_argument("--task_lora_dir", type=str, default="./ckpt")
     parser.add_argument("--oppu_lora_dir", type=str, default="./ckpt")
-    parser.add_argument("--alpha", type=float, default=0.3,
+    parser.add_argument("--alpha", type=float, default=0.5,
                         help="CoPE contrastive strength.")
     parser.add_argument("--tau", type=float, default=0.1,
                         help="CoPE plausibility threshold.")
-    parser.add_argument("--max_new_tokens", type=int, default=200)
+    parser.add_argument("--max_new_tokens", type=int, default=128)
     parser.add_argument("--repetition_penalty", type=float, default=1.0)
     parser.add_argument("--device", type=str, default="cuda")
-    parser.add_argument("--temperature", type=float, default=0.1)
+    parser.add_argument("--temperature", type=float, default=0.3)
+    parser.add_argument("--target_temperature", type=float, default=0.7)
+    parser.add_argument("--target_top_p", type=float, default=0.95)
+    parser.add_argument("--projection_seed", type=int, default=0)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--no_cache", action="store_true")
+    parser.add_argument("--task_lora", default=None)
     parser.add_argument("--start_user", type=int, default=0)
     parser.add_argument("--end_user", type=int, default=None)
     parser.add_argument("--add_profile", action="store_true")
@@ -76,33 +58,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="Use personalised speculative decoding (PSD).")
 
     # ---- Speculative decoding ----
-    parser.add_argument("--lookahead_k", type=int, default=4,
+    parser.add_argument("--lookahead_k", type=int, default=3,
                         help="Number of draft tokens generated per step.")
     parser.add_argument(
         "--target_model_path", type=str,
-        default="/fs/fast/u2022201286/Plain_main/models/Qwen/Qwen3-30B-A3B-Instruct-2507",
+        default="./models/Qwen/Qwen3-30B-A3B-Instruct-2507",
         help="Path to the large target model used as verifier.",
     )
     parser.add_argument(
         "--mlp_classifier_path", type=str,
-        default="/fs/fast/u2022201286/Plain_main/ht_score_QWEN/mlp_classifier_fact_persona.pth",
+        default="./router.pt",
         help="Path to the MLP classifier used for dynamic lambda routing.",
     )
 
-    # ---- Relaxation lambdas (paper Eq. 5-6) ----
-    parser.add_argument("--lambda_max", type=float, default=10.0,
-                        help="Lambda for personalised tokens (MLP class 1).  "
-                             "Higher values trust the draft model more.")
-    parser.add_argument("--lambda_min", type=float, default=2.0,
-                        help="Lambda for factual tokens (MLP class 0).  "
-                             "Lower values mean stricter verification.")
-
-    # ---- Confidence-threshold fast-path ----
-    parser.add_argument("--confidence_threshold", type=float, default=1.0,
-                        help="If draft probability exceeds this threshold, the "
-                             "token is accepted directly without verification.  "
-                             "Default 1.0 disables the fast-path.")
-
+    parser.add_argument("--lambda_max", type=float, default=1.0)
+    parser.add_argument("--lambda_min", type=float, default=0.2)
+    parser.set_defaults(confidence_threshold=1.0)
     # ---- Ablation toggles ----
     parser.add_argument("--static_lambda", action="store_true",
                         help="Disable MLP routing; use a single static lambda.")
@@ -110,31 +81,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="Single lambda for static mode.  When set together "
                              "with --static_lambda it overrides lambda_max and "
                              "lambda_min.")
-    parser.add_argument("--no_logic_gate", action="store_true",
-                        help="Disable the confidence-threshold fast-path "
-                             "(equivalent to confidence_threshold=1.0).")
+    parser.add_argument("--no_logic_gate", action="store_true", help="Disable entropy gating.")
     parser.add_argument("--no_user_lora", action="store_true",
                         help="Disable user-specific LoRA: use the base model "
-                             "(with task LoRA) as draft.")
+                             "as draft.")
     parser.add_argument("--mlp_layer_idx", type=int, default=-1,
                         help="Which target hidden layer feeds the MLP "
                              "(-1 = last layer).")
     parser.add_argument("--save_lambda_log", type=str, default=None,
                         help="If provided, save token-level lambda/entropy/"
                              "acceptance logs (JSON) to this file.")
+    parser.add_argument("--benchmark", action="store_true", help="Warm up and measure five PSD runs per query.")
     parser.add_argument("--measure_latency", action="store_true",
                         help="Measure per-query generation latency.")
     parser.add_argument("--estimate_flops", action="store_true",
                         help="Estimate FLOPs for PSD vs target-only baseline.")
 
-    # ---- Entropy-spike logic gate (paper Eq. 8-9) ----
+    # ---- Entropy-spike logic gate (Algorithm S1) ----
     parser.add_argument("--entropy_gate_gamma", type=float, default=2.0,
                         help="Sensitivity gamma for the entropy-spike logic gate.  "
                              "Token is vetoed if H_k > H_bar_{k-1} + gamma*sigma_H.  "
                              "Higher = more permissive.")
     parser.add_argument("--entropy_gate_beta", type=float, default=0.9,
                         help="EMA decay for the running entropy mean H_bar_k.")
-    parser.add_argument("--entropy_gate_warmup", type=int, default=4,
+    parser.add_argument("--entropy_gate_warmup", type=int, default=16,
                         help="Number of initial tokens during which the gate is "
                              "kept inactive.")
     parser.add_argument("--no_entropy_gate", action="store_true",
@@ -153,21 +123,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="[DEPRECATED] alias for --save_lambda_log")
 
     # ---- Misc ----
-    parser.add_argument("--max_queries_per_user", type=int, default=2,
+    parser.add_argument("--max_queries_per_user", type=int, default=None,
                         help="Maximum number of queries to process per user.")
 
     return parser
 
 
 def resolve_deprecated_aliases(args: argparse.Namespace) -> argparse.Namespace:
-    """Translate deprecated aliases into their canonical names.
-
-    Each deprecated flag emits a ``DeprecationWarning`` so launch scripts
-    can be updated incrementally.  The function also collapses the
-    static-lambda mode (where ``lambda_max`` and ``lambda_min`` share a
-    single value) and applies ``--no_logic_gate`` to the confidence
-    threshold.
-    """
+    """Resolve option names and static relaxation settings."""
     if args.gamma_personal is not None:
         warnings.warn(
             "--gamma_personal is deprecated; use --lambda_max instead.",
@@ -199,15 +162,12 @@ def resolve_deprecated_aliases(args: argparse.Namespace) -> argparse.Namespace:
         )
         args.save_lambda_log = args.save_gamma_log
 
-    # Static-lambda mode: collapse the two lambdas into one.
-    if args.static_lambda and args.lambda_value is not None:
-        args.lambda_max = args.lambda_value
-        args.lambda_min = args.lambda_value
-
-    # --no_logic_gate sets the confidence-threshold fast-path to off.
+    if args.static_lambda:
+        args.lambda_max = args.lambda_min = 0.6 if args.lambda_value is None else args.lambda_value
+    elif args.lambda_value is not None:
+        raise ValueError("--lambda_value requires --static_lambda")
     if args.no_logic_gate:
-        args.confidence_threshold = 1.0
-
+        args.no_entropy_gate = True
     return args
 
 
@@ -219,8 +179,6 @@ def describe_run_mode(args: argparse.Namespace) -> str:
             if args.static_lambda
             else "Speculative (Dynamic Lambda)"
         )
-        if args.no_logic_gate:
-            run_mode += " [No Confidence Fast-Path]"
         if args.no_entropy_gate:
             run_mode += " [No Entropy Gate]"
         if args.no_user_lora:
@@ -235,7 +193,7 @@ def print_run_banner(args: argparse.Namespace) -> None:
     """Pretty-print the active configuration."""
     run_mode = describe_run_mode(args)
     print("=" * 60)
-    print(f"{run_mode} Inference with Qwen3-4B")
+    print(f"{run_mode} Inference")
     print("=" * 60)
     print(f"Task: {args.task_name}")
     print(f"Users: {args.start_user} to "
@@ -245,17 +203,13 @@ def print_run_banner(args: argparse.Namespace) -> None:
         print("Speculative Decoding Parameters:")
         print(f"  Lookahead K:    {args.lookahead_k}")
         print(f"  Target Model:   {args.target_model_path}")
-        draft_kind = "Base (task LoRA)" if args.no_user_lora else "User-specific LoRA (Qwen3-4B)"
+        draft_kind = "Base" if args.no_user_lora else "User-specific LoRA"
         print(f"  Draft Model:    {draft_kind}")
         if args.static_lambda:
             print(f"  Static Lambda:  {args.lambda_max} (MLP disabled)")
         else:
             print(f"  Dynamic Lambda: max={args.lambda_max} (personalised), "
                   f"min={args.lambda_min} (factual)")
-        print(f"  Confidence Threshold: {args.confidence_threshold} (fast-path)")
-        if args.no_logic_gate:
-            print("    -> Confidence fast-path disabled "
-                  "(all tokens go to verification)")
         gate_note = " [DISABLED]" if args.no_entropy_gate else ""
         print(f"  Entropy Gate:   gamma={args.entropy_gate_gamma}, "
               f"beta={args.entropy_gate_beta}{gate_note}")

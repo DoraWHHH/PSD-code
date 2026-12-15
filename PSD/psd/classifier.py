@@ -1,68 +1,30 @@
-"""
-MLP classifier used by Personalised Speculative Decoding (PSD).
-
-The classifier takes a target-model hidden state and predicts whether
-the next token is *factual* (class 0) or *personalised* (class 1).
-The prediction is then mapped to a per-token relaxation coefficient
-``lambda`` (paper Eq. 14) that controls how aggressively the draft
-distribution is accepted during verification.
-"""
-
-from __future__ import annotations
-
+"""Backbone-specific Gaussian features and shared relevance head."""
+import hashlib
 import torch
-import torch.nn as nn
+from torch import nn
+
+
+def projection(width, backbone, seed=0):
+    key = f"{backbone}:{width}:{seed}".encode()
+    rng = torch.Generator().manual_seed(int.from_bytes(hashlib.sha256(key).digest()[:8], "big"))
+    return torch.randn(width, 2048, generator=rng) / (2048 ** 0.5)
 
 
 class MLPClassifier(nn.Module):
-    """Two-hidden-layer MLP that classifies tokens as factual vs personalised.
-
-    The architecture matches the one used at training time so that the
-    saved state dict loads cleanly.
-
-    Parameters
-    ----------
-    input_dim : int
-        Hidden size of the target model that produces the input features.
-    hidden_dim : int
-        Width of the two hidden layers.
-    """
-
-    def __init__(self, input_dim: int = 2048, hidden_dim: int = 128) -> None:
+    def __init__(self, input_dim=2048, hidden_dim=128):
         super().__init__()
-        self.model = nn.Sequential(
-            nn.Linear(input_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Dropout(0.2),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Dropout(0.2),
-            nn.Linear(hidden_dim, 2),  # 2-class logits
-        )
+        self.model = nn.Sequential(nn.Linear(input_dim, hidden_dim), nn.ReLU(),
+                                   nn.Linear(hidden_dim, 1), nn.Sigmoid())
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Compute per-position class logits.
+    def forward(self, features):
+        return self.model(features).squeeze(-1)
 
-        Parameters
-        ----------
-        x : torch.Tensor
-            Either ``(batch, input_dim)`` or ``(batch, seq_len, input_dim)``.
 
-        Returns
-        -------
-        torch.Tensor
-            Logits of shape ``(batch, 2)`` or ``(batch, seq_len, 2)``,
-            matching the rank of the input.
-        """
-        original_shape = x.shape
-        if len(original_shape) == 2:
-            x = x.unsqueeze(1)  # (batch, 1, dim)
+class Router(nn.Module):
+    def __init__(self, head, width, backbone, seed=0):
+        super().__init__()
+        self.head = head
+        self.register_buffer("P", projection(width, backbone, seed), persistent=False)
 
-        batch_size, seq_len, input_dim = x.shape
-        x = x.view(-1, input_dim)
-        out = self.model(x)
-        out = out.view(batch_size, seq_len, 2)
-
-        if len(original_shape) == 2:
-            out = out.squeeze(1)
-        return out
+    def forward(self, hidden):
+        return self.head(hidden.to(self.P) @ self.P)

@@ -13,7 +13,7 @@ Example
     python scripts/train_task_lora.py \\
         --task_name product_rating \\
         --k 0 \\
-        --batch_size 16 \\
+        --batch_size 4 \\
         --max_epoch 3 \\
         --cut_off 2048 \\
         --temperature 0.1
@@ -70,7 +70,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--task_name", type=str, required=True,
                         choices=TASK_CHOICES)
     parser.add_argument("--k", type=int, default=0)
-    parser.add_argument("--batch_size", type=int, default=16)
+    parser.add_argument("--batch_size", type=int, default=4)
     parser.add_argument("--max_epoch", type=int, default=3)
     parser.add_argument("--cut_off", type=int, default=2048)
     parser.add_argument("--temperature", type=float, default=0.1)
@@ -213,7 +213,7 @@ def main() -> None:
     print("[info] Loading tokenizer & base model ...")
     tokenizer = load_tokenizer(args.model_name)
     base_model = load_base_model(args.model_name, "auto", tokenizer)
-    print(f"[info] Hidden size: {base_model.config.hidden_size}, "
+    print(f"[info] Hidden size: {getattr(base_model.config, 'text_config', base_model.config).hidden_size}, "
           f"Layers: {getattr(base_model.config, 'num_hidden_layers', '?')}")
 
     base_model = prepare_base_model_for_training(base_model)
@@ -283,7 +283,7 @@ def main() -> None:
         suffix = "-profile-task_LoRA_ckpt" if args.add_profile else "-task_LoRA_ckpt"
         output_name = (
             f"{args.output_dir}/{args.task_name}/"
-            f"k{args.k}-{args.task_name}-Qwen3-4B-Instruct-2507{suffix}"
+            f"k{args.k}-{args.task_name}-{os.path.basename(args.model_name.rstrip(chr(47)))}{suffix}"
         )
         os.makedirs(os.path.dirname(output_name), exist_ok=True)
         model.save_pretrained(output_name)

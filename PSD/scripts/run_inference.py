@@ -1,28 +1,4 @@
-"""
-Run PSD / CoPE / OPPU inference over a per-task user split.
-
-Examples
---------
-PSD with dynamic lambda routing::
-
-    python -m scripts.run_inference \\
-        --task_name news_headline \\
-        --use_speculative --lookahead_k 4 \\
-        --measure_latency --estimate_flops
-
-CoPE contrastive baseline::
-
-    python -m scripts.run_inference \\
-        --task_name news_headline \\
-        --alpha 0.3 --tau 0.1
-
-OPPU plain-decoding baseline::
-
-    python -m scripts.run_inference \\
-        --task_name news_headline \\
-        --use_baseline_only
-"""
-
+"""Run PSD, CoPE or OPPU over a user split."""
 from __future__ import annotations
 
 import os
@@ -79,7 +55,7 @@ def _resolve_lora_paths(args) -> Dict[str, str]:
     lora_suffix = "-OPPU_LoRA" if not args.use_dpo_model else "-OPPU_DPO_LoRA"
     task_lora_path = (
         f"{args.task_lora_dir}/{args.task_name}/"
-        f"k{args.k}-{args.task_name}-Qwen3-4B-Instruct-2507-task_LoRA_ckpt"
+        f"k{args.k}-{args.task_name}-{os.path.basename(args.model_name.rstrip(chr(47)))}-task_LoRA_ckpt"
     )
     return {"task_lora": task_lora_path, "lora_suffix": lora_suffix}
 
@@ -87,7 +63,7 @@ def _resolve_lora_paths(args) -> Dict[str, str]:
 def _user_lora_path(args, lora_suffix: str, user_id: int) -> str:
     return (
         f"{args.oppu_lora_dir}/{args.task_name}/"
-        f"k{args.k}-{args.task_name}-Qwen3-4B-Instruct-2507{lora_suffix}-{user_id}"
+        f"k{args.k}-{args.task_name}-{os.path.basename(args.model_name.rstrip(chr(47)))}{lora_suffix}-{user_id}"
     )
 
 
@@ -115,15 +91,15 @@ def _build_output_filename(args, output_dir: str) -> str:
     if args.use_speculative:
         mode_suffix = "_speculative"
         if args.static_lambda:
-            mode_suffix += "_static_lambda"
-        if args.no_logic_gate:
-            mode_suffix += "_no_fastpath"
+            mode_suffix += f"_static_lambda{args.lambda_max}"
         if args.no_entropy_gate:
             mode_suffix += "_no_entropygate"
         if args.no_user_lora:
             mode_suffix += "_no_userlora"
-        mode_suffix += f"_k{args.lookahead_k}_conf{args.confidence_threshold}"
+        mode_suffix += f"_k{args.lookahead_k}_seed{args.seed}_T{args.temperature}"
         mode_suffix += f"_eg{args.entropy_gate_gamma}"
+        if args.benchmark:
+            mode_suffix += "_benchmark"
         if args.mlp_layer_idx != -1:
             mode_suffix += f"_layer{args.mlp_layer_idx}"
     elif args.use_baseline_only:
@@ -138,7 +114,7 @@ def _build_output_filename(args, output_dir: str) -> str:
 
     return (
         f"{output_dir}/output-"
-        f"{method_tag}-k{args.k}-{args.task_name}-Qwen3-4B-Instruct-2507"
+        f"{method_tag}-k{args.k}-{args.task_name}-{os.path.basename(args.model_name.rstrip(chr(47)))}"
         f"{profile_suffix}{dpo_suffix}{mode_suffix}.json"
     )
 
@@ -150,6 +126,12 @@ def main() -> None:
     parser = build_arg_parser()
     args = parser.parse_args()
     args = resolve_deprecated_aliases(args)
+    if args.benchmark:
+        if not args.use_speculative or args.save_lambda_log:
+            raise ValueError("Benchmark requires PSD without trace logging")
+        args.measure_latency = True
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
     print_run_banner(args)
 
     # ---- 1) Tokenizer ----
@@ -163,7 +145,10 @@ def main() -> None:
     # ---- 3) Task LoRA ----
     print("\n3. Loading task LoRA...")
     paths = _resolve_lora_paths(args)
-    base_model = merge_task_lora(base_model, paths["task_lora"])
+    if not args.task_lora and os.path.isdir(paths["task_lora"]):
+        args.task_lora = paths["task_lora"]
+    if args.task_lora and not args.no_user_lora:
+        base_model = merge_task_lora(base_model, args.task_lora)
     base_model.eval()
 
     # ---- 4) Target model (speculative only) ----
@@ -173,6 +158,8 @@ def main() -> None:
     if args.use_speculative:
         print("\n4. Loading target model (verifier) for speculative decoding...")
         try:
+            if load_tokenizer(args.target_model_path).get_vocab() != tokenizer.get_vocab():
+                raise ValueError("Draft and target token IDs must match")
             target_model = load_target_model(args.target_model_path, tokenizer)
             print(f"   [ok]   Target model loaded from {args.target_model_path}")
             hidden_dim, num_layers = get_target_model_dims(target_model)
@@ -192,6 +179,8 @@ def main() -> None:
                 mlp_classifier = load_mlp_classifier(
                     classifier_path=args.mlp_classifier_path,
                     input_dim=hidden_dim,
+                    backbone=target_model.config.model_type,
+                    projection_seed=args.projection_seed,
                     device=args.device,
                 )
                 print(f"   [ok]   MLP classifier loaded from {args.mlp_classifier_path}")
@@ -218,6 +207,7 @@ def main() -> None:
     successful_users: List[int] = []
 
     latency_stats = LatencyStats()
+    benchmark = []
     flops_stats = FlopsStats()
 
     for user_id in tqdm(
@@ -248,7 +238,7 @@ def main() -> None:
                         os.path.basename(args.save_lambda_log)
                     )[0]
                     log_filepath = (
-                        f"{os.path.dirname(args.save_lambda_log)}/"
+                        f"{log_dir or chr(46)}/"
                         f"{base_log_name}_user{user_id}.json"
                     )
 
@@ -259,7 +249,7 @@ def main() -> None:
                                  _args_dict=args_dict_snapshot):
                     if _filepath:
                         save_lambda_log(
-                            entries, draft_fwd, verify_fwd, _filepath, _args_dict
+                            entries, draft_fwd, verify_fwd, _filepath[:-5] + f"_q{query_index}.json", _args_dict
                         )
 
                 generator = RelaxedSpeculativeGenerator(
@@ -268,12 +258,11 @@ def main() -> None:
                     tokenizer=tokenizer,
                     mlp_classifier=mlp_classifier,
                     temp=args.temperature,
-                    top_p=0.9,
-                    top_k=10,
-                    repetition_penalty=args.repetition_penalty,
+                    top_p=args.target_top_p,
+                    target_temp=args.target_temperature,
+                    use_cache=not args.no_cache,
                     lambda_max=args.lambda_max,
                     lambda_min=args.lambda_min,
-                    confidence_threshold=args.confidence_threshold,
                     static_lambda=args.static_lambda,
                     mlp_layer_idx=args.mlp_layer_idx,
                     save_log_callback=log_callback if args.save_lambda_log else None,
@@ -296,7 +285,7 @@ def main() -> None:
                 )
 
             queries = user_data.get("query", [])[: args.max_queries_per_user]
-            for query in queries:
+            for query_index, query in enumerate(queries):
                 prompt = build_prompt(
                     query_input=query["input"],
                     task_name=args.task_name,
@@ -308,7 +297,23 @@ def main() -> None:
                     add_profile=args.add_profile,
                 )
 
-                start_time = time.time()
+                if args.benchmark:
+                    with torch.random.fork_rng():
+                        for seed in (-1,0,1,2,3,4):
+                            torch.manual_seed(max(0, seed))
+                            if torch.cuda.is_available():
+                                torch.cuda.synchronize()
+                            t0 = time.perf_counter()
+                            _, measurements = generator.generate(prompt, args.max_new_tokens, args.lookahead_k)
+                            if torch.cuda.is_available():
+                                torch.cuda.synchronize()
+                            elapsed = time.perf_counter()-t0
+                            if seed >= 0:
+                                benchmark.append(dict(user=user_id, query=query_index, seed=seed,
+                                    ms_per_token=1000*elapsed/max(1,measurements["total_generated_tokens"])))
+                if args.measure_latency and torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                start_time = time.perf_counter()
 
                 if args.use_speculative:
                     output, gen_stats = generator.generate(
@@ -337,8 +342,10 @@ def main() -> None:
                         args.debug,
                     )
 
-                latency_sec = time.time() - start_time
-                output_tokens = len(tokenizer.encode(output))
+                if args.measure_latency and torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                latency_sec = time.perf_counter() - start_time
+                output_tokens = gen_stats["total_generated_tokens"] if args.use_speculative else len(tokenizer.encode(output, add_special_tokens=False))
 
                 if args.measure_latency:
                     latency_stats.add(
@@ -388,8 +395,9 @@ def main() -> None:
     output_json: Dict[str, Any] = {
         "task": name2taskid.get(args.task_name, args.task_name),
         "task_name": args.task_name,
+        "task_lora": args.task_lora if not args.no_user_lora else None,
         "model": (
-            f"{describe_run_mode(args).split()[0]}_Qwen3-4B"
+            f"{describe_run_mode(args).split()[0]}_{os.path.basename(args.model_name)}"
         ),
         "use_speculative": args.use_speculative,
         "use_baseline_only": args.use_baseline_only,
@@ -437,6 +445,10 @@ def main() -> None:
         "add_profile": args.add_profile,
         "use_dpo_model": args.use_dpo_model,
         "temperature": args.temperature,
+        "seed": args.seed,
+        "projection_seed": args.projection_seed,
+        "target_temperature": args.target_temperature,
+        "target_top_p": args.target_top_p,
         "repetition_penalty": args.repetition_penalty,
         "golds": all_predictions,
         "statistics": {
@@ -462,6 +474,8 @@ def main() -> None:
             ),
         }
 
+    if benchmark:
+        output_json["benchmark"] = {"runs":benchmark, "mean_ms_per_token":float(np.mean([r["ms_per_token"] for r in benchmark]))}
     if flops_report is not None:
         output_json["flops_estimation"] = flops_report
 
@@ -470,6 +484,8 @@ def main() -> None:
         json.dump(output_json, f, indent=4)
 
     print(f"\n[done] Results saved to: {output_filename}")
+    if failed_users or not all_predictions:
+        raise SystemExit("Incomplete inference. Inspect the user records before evaluation.")
 
 
 if __name__ == "__main__":

@@ -1,30 +1,7 @@
-"""
-Train one personal LoRA adapter per user (OPPU) on top of an already
-task-adapted base model.
-
-For each user u in ``user_top_100_history.json`` the script:
-
-1. Re-initialises a fresh LoRA module on the merged ``base_model`` +
-   ``task_lora`` checkpoint.
-2. Fine-tunes it on u's history records (with optional BM25-retrieved
-   sub-history and / or user profile augmentation).
-3. Saves the adapter to ``ckpt/<task>/k<k>-<task>-...-OPPU_LoRA-<u>``.
-4. Optionally runs the held-out queries through the freshly trained
-   adapter to produce a per-user output JSON for evaluation.
-
-Example
--------
-::
-
-    python scripts/train_oppu_lora.py \\
-        --task_name movie_tagging \\
-        --k 1 \\
-        --batch_size 16 --max_epoch 2 \\
-        --task_lora ./ckpt/movie_tagging/k1-movie_tagging-Qwen3-4B-Instruct-2507-task_LoRA_ckpt
-"""
-
+"""Train an independent draft adapter for each user profile."""
 from __future__ import annotations
 
+from copy import deepcopy
 import argparse
 import json
 import os
@@ -43,7 +20,7 @@ sys.path.insert(0, os.path.dirname(_HERE))
 
 from psd.cli import TASK_CHOICES
 from psd.data import load_prompt_template, load_test_data
-from psd.models import load_base_model, load_tokenizer
+from psd.models import load_base_model, load_tokenizer, merge_task_lora
 from psd.prompting import get_extractor
 from psd.sft_examples import build_oppu_lora_examples
 from psd.training.peft_setup import (
@@ -83,14 +60,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--task_name", type=str, required=True,
                         choices=TASK_CHOICES)
     parser.add_argument("--k", type=int, default=0)
-    parser.add_argument("--batch_size", type=int, default=16)
-    parser.add_argument("--max_epoch", type=int, default=2)
+    parser.add_argument("--batch_size", type=int, default=4)
+    parser.add_argument("--max_epoch", type=int, default=3)
     parser.add_argument("--cut_off", type=int, default=2048)
     parser.add_argument("--temperature", type=float, default=0.1)
     parser.add_argument("--add_profile", action="store_true")
     parser.add_argument("--task_lora", type=str,
-                        default="./ckpt/movie_tagging/"
-                                "k1-movie_tagging-Qwen3-4B-Instruct-2507-task_LoRA_ckpt",
+                        default=None,
                         help="Path to the task-level LoRA checkpoint to merge "
                              "into the base model before per-user training.")
     parser.add_argument("--access_token", type=str, default=None)
@@ -107,21 +83,6 @@ def _load_test_profile(task_name: str) -> Optional[List[Dict[str, Any]]]:
         return None
     with open(path, "r") as f:
         return json.load(f)
-
-
-def _load_task_adapted_base(base_model, task_lora_path: str):
-    """Try to merge the task-level LoRA into ``base_model``; warn on failure."""
-    try:
-        wrapped = PeftModel.from_pretrained(
-            model=base_model, model_id=task_lora_path, is_trainable=False
-        )
-        merged = wrapped.merge_and_unload()
-        print(f"[info] Loaded and merged task LoRA from {task_lora_path}")
-        return merged
-    except Exception as e:
-        print(f"[warn] Could not load task LoRA from {task_lora_path}: {e}")
-        print("[warn] Proceeding with the base model only.")
-        return base_model
 
 
 def _generate_for_user(
@@ -216,10 +177,11 @@ def main() -> None:
     print("[info] Loading tokenizer & base model ...")
     tokenizer = load_tokenizer(args.model_name)
     base_model = load_base_model(args.model_name, "auto", tokenizer)
-    print(f"[info] Hidden size: {base_model.config.hidden_size}")
+    print(f"[info] Hidden size: {getattr(base_model.config, 'text_config', base_model.config).hidden_size}")
 
     base_model = prepare_base_model_for_training(base_model)
-    base_model = _load_task_adapted_base(base_model, args.task_lora)
+    if args.task_lora:
+        base_model = merge_task_lora(base_model, args.task_lora)
     print_trainable_parameters(base_model)
 
     peft_config = build_lora_config()
@@ -251,8 +213,8 @@ def main() -> None:
         if args.add_profile and test_profile and i < len(test_profile):
             user_profile_text = test_profile[i]["output"]
 
-        # (A) Build a fresh personal adapter on top of the merged base.
-        model = get_peft_model(base_model, peft_config)
+        # Each user starts from the same draft weights.
+        model = get_peft_model(deepcopy(base_model), deepcopy(peft_config))
         print_trainable_parameters(model)
 
         examples = build_oppu_lora_examples(
@@ -286,7 +248,7 @@ def main() -> None:
         # Save personal adapter.
         output_name = (
             f"{args.output_dir}/{args.task_name}/"
-            f"k{args.k}-{args.task_name}-Qwen3-4B-Instruct-2507-OPPU_LoRA-{i}"
+            f"k{args.k}-{args.task_name}-{os.path.basename(args.model_name.rstrip(chr(47)))}-OPPU_LoRA-{i}"
         )
         os.makedirs(os.path.dirname(output_name), exist_ok=True)
         model.save_pretrained(output_name)
@@ -306,6 +268,8 @@ def main() -> None:
                     args=args,
                 )
             )
+
+        del trainer, model
 
     # -------- Persist aggregated predictions --------
     if pred_all:
