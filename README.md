@@ -291,29 +291,4 @@ emit a `DeprecationWarning`; see `psd/cli.py` for the full mapping.
 If you use this code, please cite both PSD and the underlying OPPU
 paper, whose data splits we reuse:
 
-```bibtex
-@inproceedings{psd2025,
-  title  = {Personalised Speculative Decoding via Dual-Gated Relaxed Verification},
-  author = {Anonymous},
-  year   = {2025},
-  note   = {Placeholder; replace with the final venue and author list.}
-}
 
-@article{tan2024democratizing,
-  title   = {Democratizing Large Language Models via Personalized Parameter-Efficient Fine-tuning},
-  author  = {Tan, Zhaoxuan and Zeng, Qingkai and Tian, Yijun and Liu, Zheyuan and Yin, Bing and Jiang, Meng},
-  journal = {arXiv preprint arXiv:2402.04401},
-  year    = {2024}
-}
-
-@article{salemi2024lamp,
-  title   = {LaMP: When Large Language Models Meet Personalization},
-  author  = {Salemi, Alireza and Mysore, Sheshera and Bendersky, Michael and Zamani, Hamed},
-  journal = {arXiv preprint arXiv:2304.11406},
-  year    = {2023}
-}
-```
-
-## License
-
-Apache-2.0.
